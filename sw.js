@@ -7,7 +7,7 @@
    Al publicar una versión nueva, cambia VERSION para que los teléfonos
    descarguen los archivos nuevos.
    ===================================================================== */
-const VERSION = 'fincontrol-v2.0.0';
+const VERSION = 'fincontrol-v2.0.1';
 const SHELL = [
   './',
   'index.html',
