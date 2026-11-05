@@ -8,5 +8,5 @@
    modificar las filas del usuario que inició sesión. NUNCA pongas aquí la
    llave "service_role" / "secret".
    ===================================================================== */
-export const SUPABASE_URL = 'https://ytajbqpmbsxrpwivibvv.supabase.co/rest/v1/';
+export const SUPABASE_URL = 'https://ytajbqpmbsxrpwivibvv.supabase.co';
 export const SUPABASE_ANON_KEY = 'sb_publishable_CaLrwgXpPnU5Ex5HS3ZMHg_Pt-eToVa';
