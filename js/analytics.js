@@ -3,7 +3,7 @@
    Cálculos de la pantalla Análisis (sin DOM ni red). Igual que calc.js:
    todo el dinero va en CENTAVOS enteros y gasto neto = gastos - reembolsos.
    ===================================================================== */
-import { alive, toCents, monthOf, addMonths, categoryIndex, balances, budgetStatus, daysInMonth, isLiability } from './calc.js';
+import { alive, toCents, monthOf, addMonths, categoryIndex, txEffects, budgetStatus, daysInMonth, isLiability } from './calc.js';
 
 /* ---------------------------------------------------------------------
    Ingresos extraordinarios
@@ -95,18 +95,6 @@ export function totals(rows, current) {
   };
 }
 
-/**
- * Mes que por sí solo cambia el signo del balance: el periodo queda a favor,
- * pero sin ese mes habría faltado dinero. Devuelve { ym, income, rest } o null.
- */
-export function pivotMonth(rows) {
-  if (rows.length < 3) return null;
-  const total = sum(rows.map((r) => r.balance));
-  const top = rows.reduce((a, b) => (b.balance > a.balance ? b : a));
-  const rest = total - top.balance;
-  return total > 0 && rest < 0 ? { ym: top.ym, income: top.income, rest } : null;
-}
-
 /** Total por clave (categoría o fuente) en el periodo, de mayor a menor. */
 export function totalsBy(rows, field) {
   const out = new Map();
@@ -152,18 +140,104 @@ export function budgetHistory(budgets, txs, categories, months) {
 }
 
 const isMortgage = (a) => a.kind === 'loan' && /hipotec/i.test(a.name);
-/** Saldos al cierre de cada mes: deudas sin hipoteca, hipoteca, tarjetas y disponible. */
+/** Dinero disponible: lo que está en efectivo, bancos y ahorros. */
+export const LIQUID_KINDS = new Set(['cash', 'bank', 'savings']);
+
+/**
+ * Desde cuándo existe cada cuenta: la fecha de su saldo inicial o la de su
+ * primer movimiento, lo que ocurra antes. Así un préstamo abierto en noviembre
+ * no aparece como deuda desde enero.
+ */
+function openings(accounts, txs) {
+  const out = new Map(accounts.map((a) => [a.id, a.opening_date || '0000-00-00']));
+  for (const t of txs) for (const [id] of txEffects(t)) if (out.has(id) && t.date < out.get(id)) out.set(id, t.date);
+  return out;
+}
+
+/**
+ * Saldos en centavos ("valor para ti": deudas en negativo) al terminar un día,
+ * o al empezarlo si start es true (incluye los saldos iniciales de ese día).
+ */
+function snapshot(accounts, txs, opened, date, start = false) {
+  const out = new Map();
+  for (const a of accounts) out.set(a.id, opened.get(a.id) <= date ? toCents(a.opening_balance) : 0);
+  for (const t of txs) {
+    if (start ? t.date >= date : t.date > date) continue;
+    for (const [id, d] of txEffects(t)) if (out.has(id)) out.set(id, out.get(id) + d);
+  }
+  return out;
+}
+
+/** Resume un snapshot: disponible, deudas sin hipoteca, hipoteca y tarjetas. */
+function summary(accounts, bal) {
+  const add = (test, sign = 1) => sum(accounts.filter(test).map((a) => bal.get(a.id) * sign)) || 0;
+  return {
+    bal, available: add((a) => LIQUID_KINDS.has(a.kind)),
+    debt: add((a) => isLiability(a.kind) && !isMortgage(a), -1), mortgage: add(isMortgage, -1),
+    cards: add((a) => a.kind === 'credit_card', -1),
+  };
+}
+
+/** Saldos al empezar el periodo y al cierre de cada mes. */
 export function balanceHistory(accounts, txs, months) {
-  const live = alive(accounts);
-  return months.map((ym) => {
-    const bal = balances(accounts, txs, `${ym}-${daysInMonth(ym)}`);
-    const add = (test) => sum(live.filter(test).map((a) => bal.get(a.id).display));
-    return {
-      ym, bal,
-      debt: add((a) => isLiability(a.kind) && !isMortgage(a)), mortgage: add(isMortgage),
-      cards: add((a) => a.kind === 'credit_card'), available: add((a) => ['cash', 'bank', 'savings'].includes(a.kind)),
-    };
-  });
+  const acc = alive(accounts), live = alive(txs), opened = openings(acc, live);
+  const from = `${months[0]}-01`, last = months[months.length - 1], to = `${last}-${daysInMonth(last)}`;
+  return {
+    // Deudas que empezaron dentro del periodo, por su saldo inicial.
+    newDebt: sum(acc.filter((a) => isLiability(a.kind) && opened.get(a.id) > from && opened.get(a.id) <= to).map((a) => -toCents(a.opening_balance))),
+    start: summary(acc, snapshot(acc, live, opened, `${months[0]}-01`, true)),
+    months: months.map((ym) => ({ ym, ...summary(acc, snapshot(acc, live, opened, `${ym}-${daysInMonth(ym)}`)) })),
+  };
+}
+
+/**
+ * A dónde fue el dinero: explica, línea por línea, el cambio entre el saldo al
+ * empezar y al terminar el periodo. Sin accountId mira todo el dinero disponible;
+ * con accountId, solo esa cuenta. La suma de las líneas siempre es end - start.
+ * Los pagos a una deuda aparecen por el tipo de cuenta que los recibe.
+ */
+export function moneyTrail(accounts, txs, months, accountId = null) {
+  const acc = alive(accounts), live = alive(txs), opened = openings(acc, live);
+  const byId = new Map(acc.map((a) => [a.id, a]));
+  const inside = (id) => (accountId ? id === accountId : LIQUID_KINDS.has(byId.get(id)?.kind));
+  const from = `${months[0]}-01`, last = months[months.length - 1], to = `${last}-${daysInMonth(last)}`;
+  const total = (bal) => sum([...bal].filter(([id]) => inside(id)).map(([, v]) => v));
+  const start = total(snapshot(acc, live, opened, from, true)), end = total(snapshot(acc, live, opened, to));
+
+  const l = { income: 0, expense: 0, refund: 0, cards: 0, debts: 0, received: 0, sent: 0, other: 0, adjustment: 0, opened: 0 };
+  const retained = new Map();      // ingresos que no pasaron por una cuenta disponible
+  let cardPurchases = 0;
+  for (const a of acc) if (inside(a.id) && opened.get(a.id) > from && opened.get(a.id) <= to) l.opened += toCents(a.opening_balance);
+  for (const t of live) {
+    if (t.date < from || t.date > to) continue;
+    const a = toCents(t.amount), kind = byId.get(t.account_id)?.kind;
+    if (!accountId) {
+      if (t.type === 'income' && !inside(t.account_id) && kind !== 'investment') retained.set(t.account_id, (retained.get(t.account_id) || 0) + a);
+      if (kind === 'credit_card' && t.type === 'expense') cardPurchases += a;
+      if (kind === 'credit_card' && t.type === 'refund') cardPurchases -= a;
+    }
+    if (t.type !== 'transfer') {
+      if (inside(t.account_id)) l[t.type] += t.type === 'expense' ? -a : a;
+      continue;
+    }
+    const out = inside(t.account_id), into = inside(t.to_account_id);
+    if (out === into) continue;                       // entre cuentas propias: no cambia el total
+    const v = into ? a : -a;
+    if (accountId) { l[into ? 'received' : 'sent'] += v; continue; }
+    const other = byId.get(into ? t.account_id : t.to_account_id)?.kind;
+    l[other === 'credit_card' ? 'cards' : other === 'loan' || other === 'payable' ? 'debts' : 'other'] += v;
+  }
+  return {
+    start, end, change: end - start, lines: l, cardPurchases,
+    retained: [...retained].map(([id, v]) => ({ account: byId.get(id), total: v })).filter((x) => x.account).sort((a, b) => b.total - a.total),
+  };
+}
+
+/** Categorías de los gastos cargados a una cuenta en el periodo (p. ej. descuentos del rol). */
+export function expenseNames(txs, categories, months, accountId) {
+  const { mainOf } = categoryIndex(categories);
+  return [...new Set(alive(txs).filter((t) => t.type === 'expense' && t.account_id === accountId && months.includes(monthOf(t.date)))
+    .map((t) => mainOf(t.category_id)?.name).filter(Boolean))];
 }
 
 /* ---------------------------------------------------------------------
@@ -236,10 +310,10 @@ export function suggestions({ txs, categories, accounts, budgets, ym, current, f
 
   // 4. La deuda de tarjetas subió en el último mes cerrado.
   if (ym > first) {
-    const [a, b] = balanceHistory(accounts, txs, [addMonths(ym, -1), ym]);
+    const [a, b] = balanceHistory(accounts, txs, [addMonths(ym, -1), ym]).months;
     if (b.cards - a.cards >= 100) {
       const card = alive(accounts).filter((x) => x.kind === 'credit_card')
-        .map((x) => ({ x, d: b.bal.get(x.id).display - a.bal.get(x.id).display })).sort((p, q) => q.d - p.d)[0];
+        .map((x) => ({ x, d: a.bal.get(x.id) - b.bal.get(x.id) })).sort((p, q) => q.d - p.d)[0];
       out.push({ kind: 'cards', ym, diff: b.cards - a.cards, account: card.x });
     }
   }

@@ -90,7 +90,7 @@ const ui = {
   showArchived: false,
   catTab: 'expense',
   accountLimit: 60,
-  ana: { period: 'year', from: '', to: '', account: '', withoutExtra: false, month: null, allCats: false, open: new Set() },
+  ana: { period: 'year', from: '', to: '', account: '', withoutExtra: false, month: null, chart: 'flow', allCats: false, open: new Set() },
 };
 /** Pantalla ancha: mismo corte que el CSS de escritorio. */
 const wide = window.matchMedia('(min-width: 900px)');
@@ -547,16 +547,23 @@ function analisis() {
 
   // Con una cuenta elegida, tarjeta, presupuesto y deudas no aplican: son de todas las cuentas.
   const all = !o.account;
-  const blocks = [anaFlow(rows, current), anaSources(rows, t, catOf), anaCategories(rows, current, catOf)];
+  const acc = all ? null : S.get('accounts', o.account);
+  const trail = A.moneyTrail(accs, txs, months, o.account || null);
+  // Saldo que se sigue en el tiempo: el dinero disponible, o el de la cuenta elegida (deudas en positivo).
+  const sign = acc && C.isLiability(acc.kind) ? -1 : 1;
+  const closing = (h) => (all ? h.available : h.bal.get(acc.id) * sign);
+  const cash = history.months.map((h, i) => ({ ym: h.ym, end: closing(h), start: closing(i ? history.months[i - 1] : history.start) }));
+  const ctx = { rows, t, current, months, history, acc, trail, sign, cash };
   const change = lastClosed ? A.changes(txs, cats, accs, lastClosed, first, opts) : null;
   const second = [change && change.list.length ? anaChanges(change, catOf) : '', all ? anaCards(rows, current) : ''].filter(Boolean);
   const third = all ? [anaBudget(A.budgetHistory(S.rows('budgets'), txs, cats, months)), anaBalances(history)].filter(Boolean) : [];
   const pair = (list, cls = '') => (list.length > 1 ? `<div class="ana-two ${cls}">${list.join('')}</div>` : list.join(''));
 
-  return frame(`${anaLead(rows, t, current)}
-    ${anaKpis(t, history, all)}
-    ${pair(blocks.slice(0, 2).filter(Boolean), 'a')}
-    ${blocks[2]}
+  return frame(`${anaLead(ctx)}
+    ${anaKpis(ctx)}
+    ${pair([anaTrail(ctx, cats, txs), anaSources(rows, t, catOf)].filter(Boolean), 'b')}
+    ${anaFlow(ctx)}
+    ${anaCategories(rows, current, catOf)}
     ${pair(second)}
     ${pair(third)}
     ${all ? anaTodo({ txs, categories: cats, accounts: accs, budgets: S.rows('budgets'), ym: C.addMonths(current, -1), current, first }) : ''}`);
@@ -568,52 +575,115 @@ function fold(key, title, hint, body) {
     : `<details class="panel" data-fold="${key}" ${ui.ana.open.has(key) ? 'open' : ''}><summary><h2>${title}</h2><span>${hint}</span></summary><div>${body}</div></details>`;
 }
 
-/** Conclusión del periodo en una frase. */
-function anaLead(rows, t, current) {
-  const pivot = A.pivotMonth(rows);
-  const deficit = t.closed ? (t.deficit ? `El gasto superó al ingreso en ${t.deficit} de ${plural(t.closed, 'mes cerrado', 'meses cerrados')}.` : `En ${t.closed === 1 ? 'el mes cerrado' : `los ${t.closed} meses cerrados`} ingresó más de lo que gastaste.`) : '';
-  const open = rows.some((r) => r.ym === current) ? ` ${cap(monthName(current))} sigue en curso.` : '';
-  let head, sub = deficit + open;
-  if (pivot) {
-    head = `Sin contar ${esc(monthText(pivot.ym))}, gastaste ${dol(-pivot.rest)} más de lo que ingresó.`;
-    sub = `En ${esc(monthText(pivot.ym))} entraron ${dol(pivot.income)}, y ese mes sostiene el balance del periodo. ${sub}`;
-  } else if (t.balance < 0) head = `Gastaste ${dol(-t.balance)} más de lo que ingresó.`;
-  else if (t.income > 0) head = `Te quedaron ${dol(t.balance)}, el ${Math.round((t.balance / t.income) * 100)} % de lo que ingresó.`;
-  else head = 'No hay ingresos ni gastos en este periodo.';
-  if (ui.ana.withoutExtra && t.extra) head = `Sin ingresos extraordinarios: ${head[0].toLowerCase()}${head.slice(1)}`;
-  return `<div class="ana-lead"><p>${head}</p><p>${sub}</p></div>`;
+/** "hoy" si el periodo llega al mes en curso; si no, el cierre de su último mes. */
+const endText = ({ months, current }) => (months[months.length - 1] === current ? 'hoy' : `al cierre de ${monthText(months[months.length - 1])}`);
+
+/** Conclusión del periodo: qué pasó de verdad con el dinero en las cuentas. */
+function anaLead(ctx) {
+  const { t, acc, trail, sign, cash, current, history, months } = ctx;
+  const start = trail.start * sign, end = trail.end * sign, diff = end - start;
+  const what = acc ? (sign < 0 ? `Lo que debes en ${esc(acc.name)}` : `El saldo de ${esc(acc.name)}`) : 'Tu dinero disponible';
+  const head = Math.abs(diff) < 100 ? `${what} casi no cambió: ${dol(end)}.`
+    : `${what} ${diff > 0 ? 'subió' : 'bajó'} ${dol(Math.abs(diff))}: de ${dol(start)} a ${dol(end)}.`;
+  const sub = [];
+  if (!acc) {
+    const last = history.months[history.months.length - 1];
+    const paid = history.start.debt + history.start.mortgage - last.debt - last.mortgage + history.newDebt;
+    const extra = ui.ana.withoutExtra && t.extra ? ', sin contar los ingresos extraordinarios' : '';
+    sub.push(t.balance >= 0 ? `Ingresó ${dol(t.balance)} más de lo que gastaste${extra}.` : `Gastaste ${dol(-t.balance)} más de lo que ingresó${extra}.`);
+    if (Math.abs(paid) >= 100) sub.push(paid > 0 ? `En el mismo periodo tus deudas bajaron ${dol(paid)}${history.start.mortgage ? ', con el hipotecario incluido' : ''}.` : `En el mismo periodo tus deudas subieron ${dol(-paid)}.`);
+    if (history.newDebt >= 100) sub.push(`También empezaste deudas nuevas por ${dol(history.newDebt)}.`);
+  }
+  const closed = cash.filter((c) => c.ym < current);
+  if (closed.length > 1) {
+    const worse = closed.filter((c) => (c.end - c.start) * sign < 0).length;
+    sub.push(sign < 0 ? (worse ? `La deuda subió en ${worse} de ${closed.length} meses cerrados.` : 'La deuda no subió en ningún mes cerrado.')
+      : worse ? `Terminaste con menos dinero que al empezar en ${worse} de ${closed.length} meses cerrados.` : 'En ningún mes cerrado terminaste con menos dinero que al empezar.');
+  }
+  if (months.includes(current)) sub.push(`${cap(monthName(current))} sigue en curso.`);
+  return `<div class="ana-lead"><p>${head}</p><p>${sub.join(' ')}</p></div>`;
 }
 
-function anaKpis(t, history, all) {
+function anaKpis(ctx) {
+  const { t, acc, trail, sign, history, months } = ctx;
   const typical = (v) => (t.closed ? `Mes típico: ${dol(v)}` : 'Mes en curso');
-  const a = history[0], b = history[history.length - 1], d = b.debt - a.debt;
-  return `<div class="ana-kpis">
+  const vs = (now, before) => (Math.abs(now - before) < 100 ? 'Sin cambio en el periodo' : `${dol(Math.abs(now - before))} ${now < before ? 'menos' : 'más'} que al empezar ${esc(monthText(months[0]))}`);
+  const now = trail.end * sign, debt = history.months[history.months.length - 1].debt;
+  const label = !acc ? 'Dinero disponible' : sign < 0 ? 'Saldo por pagar' : 'Saldo';
+  return `<div class="ana-kpis${acc ? ' four' : ''}">
+    <div class="main"><span>${label} ${esc(endText(ctx))}</span><strong>${dol(now)}</strong><small>${vs(now, trail.start * sign)}</small></div>
     <div><span>Ingresos</span><strong class="pos">${dol(t.income)}</strong><small>${typical(t.typicalIncome)}</small></div>
     <div><span>Gastos</span><strong>${dol(t.expense)}</strong><small>${typical(t.typicalExpense)}</small></div>
-    <div><span>Balance</span><strong class="${t.balance < 0 ? 'neg' : 'pos'}">${sdol(t.balance)}</strong><small>${t.income > 0 ? `${Math.abs(Math.round((t.balance / t.income) * 100))} % ${t.balance < 0 ? 'más de' : 'de'} lo que ingresó` : 'Sin ingresos'}</small></div>
-    ${all ? `<div><span>Deudas sin hipoteca</span><strong>${dol(b.debt)}</strong><small>${history.length < 2 || Math.abs(d) < 100 ? 'Sin cambio en el periodo' : `${dol(Math.abs(d))} ${d < 0 ? 'menos' : 'más'} que en ${esc(monthText(a.ym))}`}</small></div>` : ''}
+    <div><span>Ingresos menos gastos</span><strong class="${t.balance < 0 ? 'neg' : ''}">${sdol(t.balance)}</strong><small>No incluye pagos de deudas</small></div>
+    ${acc ? '' : `<div><span>Deudas sin hipoteca</span><strong>${dol(debt)}</strong><small>${vs(debt, history.start.debt)}</small></div>`}
   </div>`;
+}
+
+/** Conciliación entre el saldo al empezar y al terminar el periodo. */
+function anaTrail(ctx, cats, txs) {
+  const { acc, trail, sign, months } = ctx;
+  const l = trail.lines, debt = sign < 0;
+  const row = (label, v, note = '') => (v ? `<div class="kv"><span>${label}${note ? `<small>${note}</small>` : ''}</span><b>${sdol(v * sign)}</b></div>` : '');
+  const edge = (label, v) => `<div class="kv edge"><span>${label}</span><b>${dol(v * sign)}</b></div>`;
+  const lines = !acc ? [
+    row('Ingresos que llegaron a tus cuentas', l.income),
+    row('Gastos pagados desde tus cuentas', l.expense),
+    row('Reembolsos', l.refund),
+    row('Pagos a tarjetas', l.cards, trail.cardPurchases > 0 ? `En el periodo compraste ${dol(trail.cardPurchases)} con ellas` : ''),
+    row('Pagos a préstamos y otras deudas', l.debts),
+    row('Inversiones y dinero por cobrar', l.other),
+  ] : [
+    row(debt ? 'Abonado directo desde tus ingresos' : 'Ingresos', l.income),
+    row(debt ? 'Compras y cargos' : 'Gastos', l.expense),
+    row('Reembolsos', l.refund),
+    row(debt ? 'Pagos recibidos' : 'Recibido de otras cuentas', l.received),
+    row(debt ? 'Dinero que salió hacia otras cuentas' : 'Enviado a otras cuentas y pagos de deudas', l.sent),
+  ];
+  const total = trail.retained.reduce((n, x) => n + x.total, 0);
+  const names = (x) => {
+    if (C.isLiability(x.account.kind)) return `Pago de ${esc(x.account.name)}`;
+    const e = A.expenseNames(txs, cats, months, x.account.id);
+    return e.length ? `Gastos de ${esc(e.join(', '))}` : esc(x.account.name);
+  };
+  return `<section class="panel"><h2>${acc ? `Movimiento de ${esc(acc.name)}` : 'A dónde fue tu dinero'}</h2>
+    <p class="sub" style="margin-bottom:6px">${acc ? 'Del saldo inicial al saldo final del periodo.' : 'Lo que entró y salió de tu efectivo, bancos y ahorros.'}</p>
+    ${edge(`${debt ? 'Debías' : 'Tenías'} al empezar ${esc(monthText(months[0]))}`, trail.start)}
+    ${lines.join('')}${row('Ajustes de saldo', l.adjustment)}${row(debt ? 'Deuda registrada en el periodo' : 'Saldo inicial de cuentas nuevas', l.opened)}
+    ${edge(`${debt ? 'Debes' : 'Tienes'} ${esc(endText(ctx))}`.replace(/^(Tienes|Debes) al/, debt ? 'Debías al' : 'Tenías al'), trail.end)}
+    ${total ? `<div class="aside"><p><b>Aparte, ${dol(total)} se retuvieron en tu rol.</b> Cuentan como ingreso, pero no pasaron por tus cuentas.</p>
+      ${trail.retained.map((x) => `<div class="kv"><span>${names(x)}</span><b>${dol(x.total)}</b></div>`).join('')}</div>` : ''}</section>`;
 }
 
 /** Último mes cerrado del periodo; si solo está el mes en curso, ese. */
 const lastClosedRow = (list, current) => list.filter((r) => r.ym < current).pop() || list[list.length - 1];
 
-function anaFlow(rows, current) {
+/** Gráfico mensual: ingresos y gastos, o saldo al cierre de cada mes. */
+function anaFlow(ctx) {
+  const { rows, current, cash, acc, sign } = ctx;
+  const isCash = ui.ana.chart === 'cash';
+  const balName = acc ? (sign < 0 ? 'Saldo por pagar' : 'Saldo de la cuenta') : 'Dinero disponible';
+  const data = rows.map((r, i) => ({ ...r, ...cash[i] }));
   // Un ingreso muy por encima del resto se corta para que los demás meses se puedan comparar.
-  const values = rows.flatMap((r) => [r.income, r.expense]).sort((a, b) => b - a);
-  const top = values[0] > (values[1] || 0) * 2 && values[1] > 0 ? values[1] * 1.15 : values[0];
-  const h = (v) => `${Math.max(0, Math.min(v, top) / (top || 1)) * 100}%`;
+  const values = data.flatMap((r) => (isCash ? [r.end] : [r.income, r.expense])).sort((a, b) => b - a);
+  const top = !isCash && values[1] > 0 && values[0] > values[1] * 2 ? values[1] * 1.15 : values[0];
+  const h = (v) => `${(Math.max(0, Math.min(v, top)) / (top > 0 ? top : 1)) * 100}%`;
   const bar = (v, cls) => `<i class="${cls}${v > top ? ' cut' : ''}" style="height:${h(v)}">${v > top ? `<em>${dol(v)}</em>` : ''}</i>`;
-  const sel = rows.find((r) => r.ym === ui.ana.month) || lastClosedRow(rows, current);
-  const showBal = wide.matches && rows.length <= 12;
-  return `<section class="panel"><h2>Ingresos y gastos por mes</h2>
-    <div class="legend"><span><i style="--c:var(--accent)"></i>Ingresos</span><span><i style="--c:var(--spend)"></i>Gastos</span>${values[0] > top ? '<span>La barra cortada no está a escala</span>' : ''}</div>
-    <div class="flow">${rows.map((r) => `<button type="button" class="${r.ym === current ? 'open' : ''}" data-action="ana-month" data-m="${r.ym}" aria-pressed="${sel.ym === r.ym}"
-        aria-label="${esc(cap(monthText(r.ym)))}: ingresos ${dol(r.income)}, gastos ${dol(r.expense)}">
-        <span class="flow-plot">${bar(r.income, 'in')}${bar(r.expense, 'out')}</span>${tick(r.ym, rows.length > 14)}
-        ${showBal ? `<b class="${r.balance < 0 ? 'neg' : 'pos'}">${sdol(r.balance).replace('$', '')}</b>` : ''}</button>`).join('')}</div>
-    <div class="flow-detail"><span><b>${esc(cap(monthText(sel.ym)))}${sel.ym === current ? ' (en curso)' : ''}:</b> ingresaron ${dol(sel.income)}, gastaste ${dol(sel.expense)}.
-      <b class="${sel.balance < 0 ? 'neg' : 'pos'}">${sel.balance < 0 ? `Faltaron ${dol(-sel.balance)}` : `Sobraron ${dol(sel.balance)}`}</b></span>
+  const sel = data.find((r) => r.ym === ui.ana.month) || lastClosedRow(data, current);
+  const showNum = wide.matches && rows.length <= 12;
+  const delta = sel.end - sel.start;
+  const tab = (v, label) => `<button type="button" data-action="ana-chart" data-v="${v}" aria-pressed="${ui.ana.chart === v}">${label}</button>`;
+  const num = (r) => (isCash ? `<b>${dol(r.end).replace('$', '')}</b>` : `<b class="${r.balance < 0 ? 'neg' : 'pos'}">${sdol(r.balance).replace('$', '')}</b>`);
+  return `<section class="panel"><div class="panel-head"><h2>Mes a mes</h2>
+      <div class="seg two" role="group" aria-label="Qué mostrar">${tab('flow', 'Ingresos y gastos')}${tab('cash', balName)}</div></div>
+    <div class="legend">${isCash ? `<span><i style="--c:var(${sign < 0 ? '--ink' : '--accent'})"></i>${balName} al cierre de cada mes</span>`
+      : `<span><i style="--c:var(--accent)"></i>Ingresos</span><span><i style="--c:var(--spend)"></i>Gastos</span>${values[0] > top ? '<span>La barra cortada no está a escala</span>' : ''}`}</div>
+    <div class="flow">${data.map((r) => `<button type="button" class="${r.ym === current ? 'open' : ''}" data-action="ana-month" data-m="${r.ym}" aria-pressed="${sel.ym === r.ym}"
+        aria-label="${esc(cap(monthText(r.ym)))}: ${isCash ? `${balName.toLowerCase()} ${dol(r.end)}` : `ingresos ${dol(r.income)}, gastos ${dol(r.expense)}`}">
+        <span class="flow-plot">${isCash ? bar(r.end, sign < 0 ? 'owe' : 'in') : bar(r.income, 'in') + bar(r.expense, 'out')}</span>${tick(r.ym, rows.length > 14)}
+        ${showNum ? num(r) : ''}</button>`).join('')}</div>
+    <div class="flow-detail"><span><b>${esc(cap(monthText(sel.ym)))}${sel.ym === current ? ' (en curso)' : ''}:</b>
+      ${isCash ? `empezó en ${dol(sel.start)} y ${sel.ym === current ? 'va en' : 'terminó en'} ${dol(sel.end)}. ${Math.abs(delta) < 100 ? '' : `<b class="${delta * sign < 0 ? 'neg' : 'pos'}">${delta > 0 ? 'Subió' : 'Bajó'} ${dol(Math.abs(delta))}</b>`}`
+      : `ingresos ${dol(sel.income)}, gastos ${dol(sel.expense)}. <b class="${sel.balance < 0 ? 'neg' : 'pos'}">Diferencia: ${sdol(sel.balance)}</b>`}</span>
       <button class="link-btn" data-action="ana-go" data-m="${sel.ym}">Ver movimientos</button></div></section>`;
 }
 
@@ -675,20 +745,20 @@ function anaBudget(list) {
       <span><b>${dol(b.totalSpent)}</b> <span class="muted">de ${dol(b.totalBudget)}</span></span></div>`).join('')}`);
 }
 
-function anaBalances(history) {
-  if (history.length < 2) return '';
-  const last = history[history.length - 1], first = history[0];
+function anaBalances({ start, months }) {
+  const history = [start, ...months];      // el primer punto es el inicio del periodo
+  const last = history[history.length - 1], first = start;
   const max = Math.max(1, ...history.flatMap((h) => [h.debt, h.available]));
   const min = Math.min(0, ...history.flatMap((h) => [h.debt, h.available]));
   const y = (v) => 206 - ((v - min) / (max - min)) * 180;
   const x = (i) => 10 + (i * 440) / (history.length - 1);
   const pts = (k) => history.map((h, i) => `${x(i).toFixed(1)},${y(h[k]).toFixed(1)}`).join(' ');
-  return fold('balances', 'Deudas y ahorros', `${dol(last.debt)} por pagar`, `<p class="sub">Saldo al cierre de cada mes${last.mortgage > 0 ? `, sin el hipotecario (${dol(last.mortgage)})` : ''}</p>
+  return fold('balances', 'Deudas y ahorros', `${dol(last.debt)} por pagar`, `<p class="sub">Al empezar el periodo y al cierre de cada mes${last.mortgage > 0 ? `, sin el hipotecario (${dol(last.mortgage)})` : ''}</p>
     <div class="legend"><span><i style="--c:var(--ink)"></i>Deudas</span><span><i style="--c:var(--accent)"></i>Efectivo, bancos y ahorros</span></div>
     <svg class="lines" viewBox="0 0 460 232" role="img" aria-label="Deudas: de ${dol(first.debt)} a ${dol(last.debt)}. Efectivo, bancos y ahorros: de ${dol(first.available)} a ${dol(last.available)}.">
       <line x1="10" x2="450" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)"/>
       <polyline points="${pts('debt')}" stroke="var(--ink)"/><polyline points="${pts('available')}" stroke="var(--accent)" stroke-dasharray="7 5"/>
-      <text class="ax" x="10" y="226">${shortMonth(first.ym)}</text><text class="ax" x="450" y="226" text-anchor="end">${shortMonth(last.ym)}</text></svg>
+      <text class="ax" x="10" y="226">Inicio</text><text class="ax" x="450" y="226" text-anchor="end">${shortMonth(last.ym)}</text></svg>
     <div class="kv"><span>Deudas</span><b>${dol(first.debt)} → ${dol(last.debt)}</b></div>
     <div class="kv" style="border:0"><span>Efectivo, bancos y ahorros</span><b>${dol(first.available)} → ${dol(last.available)}</b></div>`);
 }
@@ -1453,6 +1523,7 @@ document.addEventListener('click', async (e) => {
     // Análisis
     case 'ana-period': ui.ana.period = d.v; ui.ana.month = null; return render();
     case 'ana-range': return openRangeForm();
+    case 'ana-chart': ui.ana.chart = d.v; return render();
     case 'ana-month': ui.ana.month = d.m; return render();
     case 'ana-all': ui.ana.allCats = !ui.ana.allCats; return render();
     case 'ana-cat': return openCategoryAnalysis(d.id);
