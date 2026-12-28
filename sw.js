@@ -7,7 +7,7 @@
    Al publicar una versión nueva, cambia VERSION para que los teléfonos
    descarguen los archivos nuevos.
    ===================================================================== */
-const VERSION = 'fincontrol-v2.0.1';
+const VERSION = 'fincontrol-v2.1.0';
 const SHELL = [
   './',
   'index.html',
@@ -15,6 +15,7 @@ const SHELL = [
   'js/app.js',
   'js/store.js',
   'js/calc.js',
+  'js/analytics.js',
   'js/config.js',
   'js/vendor/supabase-2.117.3.js',
   'manifest.webmanifest',
@@ -25,7 +26,8 @@ const SHELL = [
 const FONTS = 'fincontrol-fonts';
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)));
+  // cache: 'reload' evita guardar copias viejas que el navegador aún tenga en memoria.
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))));
 });
 
 self.addEventListener('activate', (e) => {

@@ -4,9 +4,11 @@
    Pantallas (por hash):  #/inicio  #/movimientos  #/presupuesto  #/mas
                           #/cuentas  #/cuenta/<id>  #/categorias
                           #/favoritos  #/recordatorios  #/ajustes
+                          #/analisis
    ===================================================================== */
 import * as S from './store.js';
 import * as C from './calc.js';
+import * as A from './analytics.js';
 
 /* ---------------------------------------------------------------------
    Utilidades
@@ -19,6 +21,10 @@ const fmtMoney = new Intl.NumberFormat('es-EC', { style: 'currency', currency: '
 const money = (cents) => (cents < 0 ? '−' : '') + fmtMoney.format(Math.abs(cents) / 100);
 /** Monto con signo explícito (para movimientos). */
 const signed = (cents) => (cents > 0 ? '+' : cents < 0 ? '−' : '') + fmtMoney.format(Math.abs(cents) / 100);
+/** Dólares sin centavos, para gráficos y resúmenes de Análisis. */
+const fmtInt = new Intl.NumberFormat('es-EC', { style: 'currency', currency: 'USD', maximumFractionDigits: 0, minimumFractionDigits: 0 });
+const dol = (cents) => (Math.round(cents / 100) < 0 ? '−' : '') + fmtInt.format(Math.abs(Math.round(cents / 100)));
+const sdol = (cents) => (Math.round(cents / 100) > 0 ? '+' : '') + dol(cents);
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const monthLabel = (ym) => cap(new Date(ym + '-15T12:00:00').toLocaleDateString('es-EC', { month: 'long', year: 'numeric' }));
 const monthName = (ym) => new Date(ym + '-15T12:00:00').toLocaleDateString('es-EC', { month: 'long' });
@@ -84,7 +90,11 @@ const ui = {
   showArchived: false,
   catTab: 'expense',
   accountLimit: 60,
+  ana: { period: 'year', from: '', to: '', account: '', withoutExtra: false, month: null, allCats: false, open: new Set() },
 };
+/** Pantalla ancha: mismo corte que el CSS de escritorio. */
+const wide = window.matchMedia('(min-width: 900px)');
+wide.addEventListener('change', () => { if (location.hash.startsWith('#/analisis')) render(false); });
 let installPrompt = null;
 
 /* ---------------------------------------------------------------------
@@ -168,12 +178,12 @@ function render(routeChanged) {
   }
   const active = document.activeElement;
   const focusId = active && active.id && $('#view').contains(active) ? active.id : null;
-  const sel = focusId && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
+  const sel = focusId && active.selectionStart != null ? [active.selectionStart, active.selectionEnd] : null;
 
-  const views = { inicio, movimientos, presupuesto, mas, cuentas, cuenta, categorias, favoritos, recordatorios, ajustes };
+  const views = { inicio, movimientos, presupuesto, mas, cuentas, cuenta, categorias, favoritos, recordatorios, ajustes, analisis };
   const fn = views[route] || inicio;
   $('#view').innerHTML = fn(param);
-  const navRoute = ['cuentas', 'cuenta', 'categorias', 'favoritos', 'recordatorios', 'ajustes'].includes(route) ? 'mas' : route;
+  const navRoute = ['cuentas', 'cuenta', 'categorias', 'favoritos', 'recordatorios', 'ajustes'].includes(route) || (route === 'analisis' && !wide.matches) ? 'mas' : route;
   $$('.nav [data-nav]').forEach((a) => (a.dataset.nav === navRoute ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
 
   if (focusId) {
@@ -443,12 +453,16 @@ function movimientos() {
   const catOpts = ['expense', 'income'].map((k) => `<optgroup label="${k === 'expense' ? 'Gastos' : 'Ingresos'}">${mainCats(k, { archived: true }).map((c) =>
     `<option value="${c.id}" ${ui.filters.category === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</optgroup>`).join('');
 
+  // Desde Análisis se puede llegar filtrando por una subcategoría.
+  const sub = S.get('categories', ui.filters.category);
+  const subOpt = sub?.parent_id ? `<option value="${sub.id}" selected>${esc(catPath(sub.id))}</option>` : '';
+
   return `<div class="topbar">${monthSwitch()}${syncBadge()}</div>
     <input id="q" class="search" type="search" placeholder="Buscar comercio, nota, categoría o monto" value="${esc(ui.filters.q)}" aria-label="Buscar movimientos">
     <div class="chips" style="margin-top:10px">${chip('all', 'Todos')}${chip('expense', 'Gastos')}${chip('income', 'Ingresos')}${chip('transfer', 'Transferencias')}</div>
     <div class="filters">
       <select id="f-account" aria-label="Cuenta"><option value="">Todas las cuentas</option>${accOpts}</select>
-      <select id="f-category" aria-label="Categoría"><option value="">Todas las categorías</option>${catOpts}</select>
+      <select id="f-category" aria-label="Categoría"><option value="">Todas las categorías</option>${subOpt}${catOpts}</select>
     </div>
     <div class="totals"><span><b>${list.length}</b> movimientos</span><span>Gastos <b>${money(exp)}</b></span><span>Ingresos <b class="pos">${money(inc)}</b></span></div>
     ${days || '<div class="sheetlist" style="margin-top:16px"><p class="empty">No hay movimientos con estos filtros.</p></div>'}`;
@@ -495,6 +509,253 @@ function presupuesto() {
 }
 
 /* ---------------------------------------------------------------------
+   Pantalla: Análisis
+   Los cálculos están en analytics.js; aquí solo se arma la vista.
+   --------------------------------------------------------------------- */
+const shortMonth = (ym) => cap(new Date(ym + '-15T12:00:00').toLocaleDateString('es-EC', { month: 'short' }).replace('.', '').slice(0, 3));
+/** Etiqueta de mes para gráficos: inicial en el teléfono, tres letras en pantalla ancha. */
+const tick = (ym, many) => (wide.matches && !many ? shortMonth(ym) : shortMonth(ym)[0]);
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const thisYear = () => C.todayISO().slice(0, 4);
+const monthText = (ym) => (ym.slice(0, 4) === thisYear() ? monthName(ym) : `${monthName(ym)} de ${ym.slice(0, 4)}`);
+
+function analisis() {
+  const txs = S.rows('transactions'), cats = S.allRows('categories'), accs = S.allRows('accounts');
+  const o = ui.ana;
+  const current = C.todayISO().slice(0, 7);
+  const first = A.firstMonth(txs);
+  const chip = (v, l) => `<button class="chip" data-action="ana-period" data-v="${v}" aria-pressed="${o.period === v}">${l}</button>`;
+  const hasExtra = txs.some(A.isExtra);
+  const tools = `<div class="ana-tools">
+      <div class="chips" role="group" aria-label="Periodo">${chip('3', '3 meses')}${chip('6', '6 meses')}${chip('year', 'Este año')}
+        <button class="chip" data-action="ana-range" aria-pressed="${o.period === 'custom'}">${o.period === 'custom' ? `${shortMonth(o.from)} ${o.from.slice(0, 4)} a ${shortMonth(o.to)} ${o.to.slice(0, 4)}` : 'Elegir meses'}</button></div>
+      <select id="f-ana-account" aria-label="Cuenta"><option value="">Todas las cuentas</option>${accounts({ archived: true }).map((a) => `<option value="${a.id}" ${o.account === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>
+      ${hasExtra ? `<label class="check"><input type="checkbox" id="f-ana-extra" ${o.withoutExtra ? 'checked' : ''}> Sin ingresos extraordinarios</label>` : ''}
+    </div>`;
+  const frame = (body) => `<div class="ana">${backBar('Análisis', '#/mas', syncBadge())}${tools}${body}</div>`;
+
+  const months = first ? A.periodMonths(o, current, first) : [];
+  if (!months.length) return frame('<div class="sheetlist" style="margin-top:16px"><p class="empty">No hay movimientos en este periodo. Elige otros meses o registra el primero con el botón +.</p></div>');
+
+  const opts = { account: o.account || null, withoutExtra: o.withoutExtra };
+  const rows = A.flow(txs, cats, accs, months, opts);
+  const t = A.totals(rows, current);
+  const closed = months.filter((m) => m < current);
+  const lastClosed = closed[closed.length - 1] || null;
+  const catOf = (id) => S.get('categories', id) || { name: 'Sin categoría', color: '#64748b', icon: '•' };
+  const history = A.balanceHistory(accs, txs, months);
+
+  // Con una cuenta elegida, tarjeta, presupuesto y deudas no aplican: son de todas las cuentas.
+  const all = !o.account;
+  const blocks = [anaFlow(rows, current), anaSources(rows, t, catOf), anaCategories(rows, current, catOf)];
+  const change = lastClosed ? A.changes(txs, cats, accs, lastClosed, first, opts) : null;
+  const second = [change && change.list.length ? anaChanges(change, catOf) : '', all ? anaCards(rows, current) : ''].filter(Boolean);
+  const third = all ? [anaBudget(A.budgetHistory(S.rows('budgets'), txs, cats, months)), anaBalances(history)].filter(Boolean) : [];
+  const pair = (list, cls = '') => (list.length > 1 ? `<div class="ana-two ${cls}">${list.join('')}</div>` : list.join(''));
+
+  return frame(`${anaLead(rows, t, current)}
+    ${anaKpis(t, history, all)}
+    ${pair(blocks.slice(0, 2).filter(Boolean), 'a')}
+    ${blocks[2]}
+    ${pair(second)}
+    ${pair(third)}
+    ${all ? anaTodo({ txs, categories: cats, accounts: accs, budgets: S.rows('budgets'), ym: C.addMonths(current, -1), current, first }) : ''}`);
+}
+
+/** Bloque plegable en el teléfono y siempre abierto en pantalla ancha. */
+function fold(key, title, hint, body) {
+  return wide.matches ? `<section class="panel"><h2>${title}</h2>${body}</section>`
+    : `<details class="panel" data-fold="${key}" ${ui.ana.open.has(key) ? 'open' : ''}><summary><h2>${title}</h2><span>${hint}</span></summary><div>${body}</div></details>`;
+}
+
+/** Conclusión del periodo en una frase. */
+function anaLead(rows, t, current) {
+  const pivot = A.pivotMonth(rows);
+  const deficit = t.closed ? (t.deficit ? `El gasto superó al ingreso en ${t.deficit} de ${plural(t.closed, 'mes cerrado', 'meses cerrados')}.` : `En ${t.closed === 1 ? 'el mes cerrado' : `los ${t.closed} meses cerrados`} ingresó más de lo que gastaste.`) : '';
+  const open = rows.some((r) => r.ym === current) ? ` ${cap(monthName(current))} sigue en curso.` : '';
+  let head, sub = deficit + open;
+  if (pivot) {
+    head = `Sin contar ${esc(monthText(pivot.ym))}, gastaste ${dol(-pivot.rest)} más de lo que ingresó.`;
+    sub = `En ${esc(monthText(pivot.ym))} entraron ${dol(pivot.income)}, y ese mes sostiene el balance del periodo. ${sub}`;
+  } else if (t.balance < 0) head = `Gastaste ${dol(-t.balance)} más de lo que ingresó.`;
+  else if (t.income > 0) head = `Te quedaron ${dol(t.balance)}, el ${Math.round((t.balance / t.income) * 100)} % de lo que ingresó.`;
+  else head = 'No hay ingresos ni gastos en este periodo.';
+  if (ui.ana.withoutExtra && t.extra) head = `Sin ingresos extraordinarios: ${head[0].toLowerCase()}${head.slice(1)}`;
+  return `<div class="ana-lead"><p>${head}</p><p>${sub}</p></div>`;
+}
+
+function anaKpis(t, history, all) {
+  const typical = (v) => (t.closed ? `Mes típico: ${dol(v)}` : 'Mes en curso');
+  const a = history[0], b = history[history.length - 1], d = b.debt - a.debt;
+  return `<div class="ana-kpis">
+    <div><span>Ingresos</span><strong class="pos">${dol(t.income)}</strong><small>${typical(t.typicalIncome)}</small></div>
+    <div><span>Gastos</span><strong>${dol(t.expense)}</strong><small>${typical(t.typicalExpense)}</small></div>
+    <div><span>Balance</span><strong class="${t.balance < 0 ? 'neg' : 'pos'}">${sdol(t.balance)}</strong><small>${t.income > 0 ? `${Math.abs(Math.round((t.balance / t.income) * 100))} % ${t.balance < 0 ? 'más de' : 'de'} lo que ingresó` : 'Sin ingresos'}</small></div>
+    ${all ? `<div><span>Deudas sin hipoteca</span><strong>${dol(b.debt)}</strong><small>${history.length < 2 || Math.abs(d) < 100 ? 'Sin cambio en el periodo' : `${dol(Math.abs(d))} ${d < 0 ? 'menos' : 'más'} que en ${esc(monthText(a.ym))}`}</small></div>` : ''}
+  </div>`;
+}
+
+/** Último mes cerrado del periodo; si solo está el mes en curso, ese. */
+const lastClosedRow = (list, current) => list.filter((r) => r.ym < current).pop() || list[list.length - 1];
+
+function anaFlow(rows, current) {
+  // Un ingreso muy por encima del resto se corta para que los demás meses se puedan comparar.
+  const values = rows.flatMap((r) => [r.income, r.expense]).sort((a, b) => b - a);
+  const top = values[0] > (values[1] || 0) * 2 && values[1] > 0 ? values[1] * 1.15 : values[0];
+  const h = (v) => `${Math.max(0, Math.min(v, top) / (top || 1)) * 100}%`;
+  const bar = (v, cls) => `<i class="${cls}${v > top ? ' cut' : ''}" style="height:${h(v)}">${v > top ? `<em>${dol(v)}</em>` : ''}</i>`;
+  const sel = rows.find((r) => r.ym === ui.ana.month) || lastClosedRow(rows, current);
+  const showBal = wide.matches && rows.length <= 12;
+  return `<section class="panel"><h2>Ingresos y gastos por mes</h2>
+    <div class="legend"><span><i style="--c:var(--accent)"></i>Ingresos</span><span><i style="--c:var(--spend)"></i>Gastos</span>${values[0] > top ? '<span>La barra cortada no está a escala</span>' : ''}</div>
+    <div class="flow">${rows.map((r) => `<button type="button" class="${r.ym === current ? 'open' : ''}" data-action="ana-month" data-m="${r.ym}" aria-pressed="${sel.ym === r.ym}"
+        aria-label="${esc(cap(monthText(r.ym)))}: ingresos ${dol(r.income)}, gastos ${dol(r.expense)}">
+        <span class="flow-plot">${bar(r.income, 'in')}${bar(r.expense, 'out')}</span>${tick(r.ym, rows.length > 14)}
+        ${showBal ? `<b class="${r.balance < 0 ? 'neg' : 'pos'}">${sdol(r.balance).replace('$', '')}</b>` : ''}</button>`).join('')}</div>
+    <div class="flow-detail"><span><b>${esc(cap(monthText(sel.ym)))}${sel.ym === current ? ' (en curso)' : ''}:</b> ingresaron ${dol(sel.income)}, gastaste ${dol(sel.expense)}.
+      <b class="${sel.balance < 0 ? 'neg' : 'pos'}">${sel.balance < 0 ? `Faltaron ${dol(-sel.balance)}` : `Sobraron ${dol(sel.balance)}`}</b></span>
+      <button class="link-btn" data-action="ana-go" data-m="${sel.ym}">Ver movimientos</button></div></section>`;
+}
+
+function anaSources(rows, t, catOf) {
+  const list = A.totalsBy(rows, 'sources');
+  if (!list.length) return '';
+  const pct = Math.round((list[0].total / t.income) * 100);
+  return `<section class="panel"><h2>De dónde vino el dinero</h2>
+    <div class="split" aria-hidden="true">${list.map((s, i) => `<i style="flex:${s.total};opacity:${Math.max(.3, 1 - i * .4)}"></i>`).join('')}</div>
+    ${list.map((s) => `<div class="kv"><span>${esc(catOf(s.id).name)}</span><b>${dol(s.total)}</b></div>`).join('')}
+    ${list.length > 1 ? `<p class="sub" style="margin-top:12px">${esc(catOf(list[0].id).name)} es el ${pct} % de tus ingresos.</p>` : ''}
+    ${t.extra && !ui.ana.withoutExtra ? `<p class="sub">Incluye ${dol(t.extra)} extraordinarios.</p>` : ''}</section>`;
+}
+
+function anaCategories(rows, current, catOf) {
+  const matrix = A.categoryMatrix(rows, current);
+  if (!matrix.length) return '';
+  const rated = rows.filter((r) => r.ym < current).length >= 3;
+  if (!wide.matches) {
+    const shown = ui.ana.allCats ? matrix : matrix.slice(0, 6);
+    return `<section class="panel"><h2>Gastos por categoría</h2><p class="sub">${rated ? 'En color, los meses con el doble o más de lo habitual. ' : ''}Toca una para ver el detalle.</p>
+      ${shown.map((c) => { const m = Math.max(1, ...c.cells.map((x) => x.value)); return `<button class="cat-line" data-action="ana-cat" data-id="${c.id}"><span>${esc(catOf(c.id).name)}</span>
+        <span class="spark" aria-hidden="true">${c.cells.map((x) => `<i data-l="${x.level}" style="height:${(Math.max(0, x.value) / m) * 100}%"></i>`).join('')}</span><b>${dol(c.total)}</b></button>`; }).join('')}
+      ${matrix.length > 6 ? `<button class="link-btn" style="margin-top:6px" data-action="ana-all">${ui.ana.allCats ? 'Ver menos' : `Ver las ${matrix.length} categorías`}</button>` : ''}</section>`;
+  }
+  return `<section class="panel"><h2>Gastos por categoría, mes a mes</h2>
+    <p class="sub" style="margin-bottom:0">${rated ? 'El color compara cada mes con el promedio de su propia categoría. ' : ''}Toca una celda para ver sus movimientos, o el nombre para ver el detalle.</p>
+    ${rated ? '<div class="legend"><span><i style="--c:var(--heat-1)"></i>Alto (35 % más o superior)</span><span><i style="--c:var(--heat-2)"></i>El doble o más</span></div>' : ''}
+    <div class="heat-wrap"><table class="heat"><thead><tr><th scope="col">Categoría</th>${rows.map((r) => `<th scope="col">${shortMonth(r.ym)}</th>`).join('')}<th scope="col">Total</th></tr></thead>
+    <tbody>${matrix.map((c) => `<tr><th scope="row"><button class="link-btn" data-action="ana-cat" data-id="${c.id}">${esc(catOf(c.id).name)}</button></th>
+      ${c.cells.map((x) => `<td><button data-l="${x.level}" data-action="ana-go" data-m="${x.ym}" data-cat="${c.id}" aria-label="${esc(catOf(c.id).name)}, ${esc(monthText(x.ym))}: ${dol(x.value)}">${x.value ? dol(x.value).replace('$', '') : '<span class="muted">0</span>'}</button></td>`).join('')}<td class="tot">${dol(c.total)}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><th scope="row">Total</th>${rows.map((r) => `<td>${dol(r.expense).replace('$', '')}</td>`).join('')}<td>${dol(rows.reduce((s, r) => s + r.expense, 0))}</td></tr></tfoot></table></div></section>`;
+}
+
+function anaChanges(ch, catOf) {
+  const max = Math.max(0, ...ch.list.map((x) => x.diff)), min = Math.min(0, ...ch.list.map((x) => x.diff));
+  const span = max - min || 1, zero = (-min / span) * 100;
+  const ref = ch.months === 1 ? `en ${monthText(ch.from)}` : `tu promedio de ${monthName(ch.from)} a ${monthName(ch.to)}`;
+  return `<section class="panel"><h2>Qué cambió en ${esc(monthText(ch.ym))}</h2>
+    <p class="sub">${Math.abs(ch.total) < 100 ? `Gastaste casi lo mismo que ${esc(ref)}` : `Gastaste ${dol(Math.abs(ch.total))} ${ch.total > 0 ? 'más' : 'menos'} que ${esc(ref)}`}</p>
+    ${ch.list.map((x) => { const w = (Math.abs(x.diff) / span) * 100; return `<div class="diff"><span>${esc(catOf(x.id).name)}</span>
+      <span class="diff-bar" style="--zero:${zero}%"><i style="left:${x.diff < 0 ? zero - w : zero}%;width:${w}%;background:var(${x.diff < 0 ? '--accent' : '--spend'})"></i></span><b>${sdol(x.diff)}</b></div>`; }).join('')}</section>`;
+}
+
+function anaCards(rows, current) {
+  const list = rows.map((r) => ({ ym: r.ym, card: r.card, expense: r.expense, pct: r.expense > 0 ? Math.max(0, Math.min(100, Math.round((r.card / r.expense) * 100))) : 0 }));
+  if (!list.some((x) => x.pct)) return '';
+  const last = lastClosedRow(list, current);
+  return fold('cards', 'Cuánto pagas con tarjeta', `${last.pct} % en ${esc(monthName(last.ym))}`, `<p class="sub">Parte del gasto de cada mes que se fue a crédito. En ${esc(monthText(last.ym))}: ${dol(last.card)} de ${dol(last.expense)}.</p>
+    <div class="cols-chart">${list.map((x) => `<div class="${x === last ? 'last' : ''}"><div class="plot"><b>${x.pct}${list.length <= 8 || wide.matches ? ' %' : ''}</b><i style="height:${x.pct * .8}%"></i></div>${tick(x.ym, list.length > 14)}</div>`).join('')}</div>`);
+}
+
+function anaBudget(list) {
+  if (!list.length) return '';
+  const max = Math.max(...list.flatMap((b) => [b.totalBudget, b.totalSpent])) * 1.02;
+  const over = list.filter((b) => b.totalSpent > b.totalBudget).length;
+  return fold('budget', 'Presupuesto y gasto real', over ? `Superado ${over} de ${list.length}` : 'Dentro del límite', `<p class="sub">${over ? `Superaste el presupuesto en ${over} de ${plural(list.length, 'mes que tiene uno', 'meses que tienen uno')}.` : 'No superaste el presupuesto en ningún mes.'} La línea marca el límite.</p>
+    ${list.map((b) => `<div class="bvr"><span class="muted">${shortMonth(b.ym)}</span><span class="bvr-bar"><i data-s="${b.totalSpent > b.totalBudget ? 'over' : 'ok'}" style="width:${(Math.max(0, b.totalSpent) / max) * 100}%"></i><u style="left:${(b.totalBudget / max) * 100}%"></u></span>
+      <span><b>${dol(b.totalSpent)}</b> <span class="muted">de ${dol(b.totalBudget)}</span></span></div>`).join('')}`);
+}
+
+function anaBalances(history) {
+  if (history.length < 2) return '';
+  const last = history[history.length - 1], first = history[0];
+  const max = Math.max(1, ...history.flatMap((h) => [h.debt, h.available]));
+  const min = Math.min(0, ...history.flatMap((h) => [h.debt, h.available]));
+  const y = (v) => 206 - ((v - min) / (max - min)) * 180;
+  const x = (i) => 10 + (i * 440) / (history.length - 1);
+  const pts = (k) => history.map((h, i) => `${x(i).toFixed(1)},${y(h[k]).toFixed(1)}`).join(' ');
+  return fold('balances', 'Deudas y ahorros', `${dol(last.debt)} por pagar`, `<p class="sub">Saldo al cierre de cada mes${last.mortgage > 0 ? `, sin el hipotecario (${dol(last.mortgage)})` : ''}</p>
+    <div class="legend"><span><i style="--c:var(--ink)"></i>Deudas</span><span><i style="--c:var(--accent)"></i>Efectivo, bancos y ahorros</span></div>
+    <svg class="lines" viewBox="0 0 460 232" role="img" aria-label="Deudas: de ${dol(first.debt)} a ${dol(last.debt)}. Efectivo, bancos y ahorros: de ${dol(first.available)} a ${dol(last.available)}.">
+      <line x1="10" x2="450" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)"/>
+      <polyline points="${pts('debt')}" stroke="var(--ink)"/><polyline points="${pts('available')}" stroke="var(--accent)" stroke-dasharray="7 5"/>
+      <text class="ax" x="10" y="226">${shortMonth(first.ym)}</text><text class="ax" x="450" y="226" text-anchor="end">${shortMonth(last.ym)}</text></svg>
+    <div class="kv"><span>Deudas</span><b>${dol(first.debt)} → ${dol(last.debt)}</b></div>
+    <div class="kv" style="border:0"><span>Efectivo, bancos y ahorros</span><b>${dol(first.available)} → ${dol(last.available)}</b></div>`);
+}
+
+function anaTodo(ctx) {
+  const btn = (action, data, label) => `<button class="btn small" data-action="${action}" ${data}>${label}</button>`;
+  const hasNow = new Set(S.rows('budgets').filter((b) => b.month.slice(0, 7) === ctx.current && b.amount > 0).map((b) => b.category_id));
+  const items = A.suggestions(ctx).map((s) => {
+    switch (s.kind) {
+      case 'rising': {
+        const name = `${S.get('categories', s.id).name} (${s.main.name})`;
+        return [`<b>Revisa ${esc(name)}.</b> En ${esc(monthText(s.ym))} fueron ${dol(s.now)}; tu promedio anterior era ${dol(s.avg)} al mes.`,
+          s.main.in_budget && !s.main.archived && !hasNow.has(s.main.id) ? btn('ana-budget', `data-id="${s.main.id}"`, `Presupuestar ${esc(s.main.name)}`) : btn('ana-go', `data-m="${s.ym}" data-cat="${s.id}"`, 'Ver movimientos')];
+      }
+      case 'over': return [`<b>${esc(s.category.name)} suele pasarse del límite.</b> Superó su presupuesto en ${s.times} de ${s.of} meses.`, btn('ana-budget', `data-id="${s.category.id}"`, 'Ajustar presupuesto')];
+      case 'nobudget': return [`<b>${esc(cap(monthName(s.ym)))} no tiene presupuesto.</b> Sin él no hay alertas cuando te acercas al límite.`, btn('ana-copy', '', 'Copiar el último')];
+      case 'cards': return [`<b>La deuda de tarjetas subió.</b> Aumentó ${dol(s.diff)} en ${esc(monthText(s.ym))}, sobre todo en ${esc(s.account.name)}.`, btn('ana-go', `data-m="${s.ym}" data-account="${s.account.id}"`, 'Ver cargos')];
+    }
+  });
+  return `<section class="section"><h2 style="margin-bottom:8px">Qué puedes hacer</h2>${items.map(([text, b]) => `<div class="todo"><p>${text}</p>${b}</div>`).join('') || '<p class="muted">Nada urgente: no hay gastos fuera de lo normal ni presupuestos pendientes.</p>'}</section>`;
+}
+
+/** Abre Movimientos con el mes, la categoría o la cuenta del dato que se tocó. */
+function goToMovements(d) {
+  closeSheet();
+  ui.month = d.m;
+  ui.filters = { q: '', type: 'all', account: d.account || ui.ana.account || '', category: d.cat || '' };
+  location.hash = '#/movimientos';
+}
+
+/** Detalle de una categoría: meses, subcategorías y comercios. */
+function openCategoryAnalysis(id) {
+  const txs = S.rows('transactions'), cats = S.allRows('categories');
+  const current = C.todayISO().slice(0, 7);
+  const months = A.periodMonths(ui.ana, current, A.firstMonth(txs));
+  const opts = { account: ui.ana.account || null };
+  const rows = A.flow(txs, cats, S.allRows('accounts'), months, opts);
+  const det = A.categoryDetail(txs, cats, months, id, opts);
+  const max = Math.max(1, ...rows.map((r) => r.cats.get(id) || 0));
+  const list = (title, items) => (items.length ? `<span class="label">${title}</span>${items.map((x) => `<div class="kv"><span>${esc(x.name)}</span><b>${dol(x.total)}</b></div>`).join('')}` : '');
+  openSheet(S.get('categories', id)?.name || 'Categoría', `
+    <span class="label">Por mes (toca uno para ver sus movimientos)</span>
+    ${rows.map((r) => { const v = r.cats.get(id) || 0; return `<button class="row" style="padding:0" data-action="ana-go" data-m="${r.ym}" data-cat="${id}"><span class="bvr" style="width:100%;min-height:38px;grid-template-columns:34px minmax(0,1fr) 74px"><span class="muted">${shortMonth(r.ym)}</span><span class="bvr-bar"><i style="width:${(Math.max(0, v) / max) * 100}%"></i></span><span><b>${dol(v)}</b></span></span></button>`; }).join('')}
+    ${list('Subcategorías', det.subs)}${list('Comercios con más gasto', det.payees)}`);
+}
+
+/** Periodo a la medida, por meses completos. */
+function openRangeForm() {
+  const current = C.todayISO().slice(0, 7);
+  const first = A.firstMonth(S.rows('transactions')) || current;
+  openSheet('Elegir meses', `<form class="stack"><div class="field-row">
+      <label class="field"><span>Desde</span><input type="month" name="from" required min="${first}" max="${current}" value="${ui.ana.from || first}"></label>
+      <label class="field"><span>Hasta</span><input type="month" name="to" required min="${first}" max="${current}" value="${ui.ana.to || current}"></label></div>
+      <p class="form-error" id="ra-error" role="alert"></p>
+      <div class="sheet-actions"><button class="btn primary block" type="submit">Ver análisis</button></div></form>`, (root) => {
+    root.onsubmit = (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target), from = fd.get('from'), to = fd.get('to');
+      if (!/^\d{4}-\d{2}$/.test(from) || !/^\d{4}-\d{2}$/.test(to)) { $('#ra-error', root).textContent = 'Elige los dos meses.'; return; }
+      if (from > to) { $('#ra-error', root).textContent = 'El mes inicial debe ser anterior al final.'; return; }
+      Object.assign(ui.ana, { period: 'custom', from, to, month: null });
+      closeSheet(); render(false);
+    };
+  });
+}
+
+/* ---------------------------------------------------------------------
    Pantalla: Más
    --------------------------------------------------------------------- */
 function mas() {
@@ -503,6 +764,7 @@ function mas() {
     <svg viewBox="0 0 24 24" class="muted"><path d="m9 6 6 6-6 6"/></svg></a>`;
   return `<div class="topbar"><h1>Más</h1>${syncBadge()}</div>
     <div class="sheetlist">
+      ${link('#/analisis', '📈', 'Análisis', 'Ingresos, gastos y deudas en el tiempo')}
       ${link('#/cuentas', '🏦', 'Cuentas', 'Crear, editar, archivar y ajustar saldos')}
       ${link('#/categorias', '🗂️', 'Categorías', 'Gastos e ingresos, subcategorías y presupuesto')}
       ${link('#/favoritos', '⭐', 'Favoritos', 'Movimientos frecuentes en dos toques')}
@@ -656,7 +918,9 @@ function openSheet(title, html, onMount) {
   $('#sheet-body').innerHTML = html;
   if (!sheet.open) sheet.showModal();
   $('#sheet-body').scrollTop = 0;
-  onMount?.($('#sheet-body'));
+  const body = $('#sheet-body');
+  body.onclick = body.onchange = body.onsubmit = null;   // sin eventos del formulario anterior
+  onMount?.(body);
 }
 function closeSheet() { if (sheet.open) sheet.close(); }
 sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); });   // tocar fuera cierra
@@ -695,6 +959,8 @@ function openTxForm(opts = {}) {
     to_account_id: opts.to_account_id || null, category_id: opts.category_id || null, payee: opts.payee || '', note: '',
   };
   if (!existing && opts.template) applyTemplate(f, opts.template);
+  let extra = A.isExtra(f);
+  f.note = extra ? A.stripExtra(f.note) : f.note;
   if (!f.account_id) f.account_id = lsGet(`lastAccount:${f.type}`) && S.get('accounts', lsGet(`lastAccount:${f.type}`)) ? lsGet(`lastAccount:${f.type}`) : accountsByUse(f.type)[0]?.id;
   // Categoría seleccionada se maneja como principal + subcategoría
   const initCat = byId.get(f.category_id);
@@ -740,6 +1006,7 @@ function openTxForm(opts = {}) {
       ${type !== 'transfer' && !isAdj ? `<label class="field" style="margin-top:14px"><span>Comercio o persona (opcional)</span>
         <input id="payee" list="payees" value="${esc(f.payee || '')}" autocomplete="off"><datalist id="payees">${payees.map((p) => `<option value="${esc(p)}">`).join('')}</datalist></label>` : ''}
       <label class="field" style="margin-top:12px"><span>Nota (opcional)</span><input id="note" value="${esc(f.note || '')}" autocomplete="off"></label>
+      ${type === 'income' ? `<label class="check"><input type="checkbox" id="extra" ${extra ? 'checked' : ''}> Ingreso extraordinario (se puede excluir en Análisis)</label>` : ''}
       <p class="form-error" id="tx-error" role="alert"></p>
       <div class="sheet-actions">
         <button class="btn primary block" type="submit">${existing ? 'Guardar cambios' : `Guardar ${TYPE_LABEL[type].toLowerCase()}`}</button>
@@ -757,6 +1024,7 @@ function openTxForm(opts = {}) {
     const p = $('#payee', root); if (p) f.payee = p.value;
     const n = $('#note', root); if (n) f.note = n.value;
     const d = $('#date', root); if (d && d.value) f.date = d.value;
+    const x = $('#extra', root); if (x) extra = x.checked;
   };
   // read=false cuando los valores ya se cambiaron por código (p. ej. al aplicar un favorito),
   // para no sobrescribirlos con lo que tenían los campos antes.
@@ -829,7 +1097,7 @@ function openTxForm(opts = {}) {
         to_account_id: f.type === 'transfer' ? f.to_account_id : null,
         category_id: needsCat ? subId || mainId : null,
         payee: f.type !== 'transfer' && !isAdj && f.payee?.trim() ? f.payee.trim() : null,
-        note: f.note?.trim() || null,
+        note: (f.type === 'income' ? A.withExtra(f.note, extra) : f.note?.trim()) || null,
       };
       const saved = await S.save('transactions', row);
       lsSet(`lastAccount:${f.type}`, f.account_id);
@@ -1182,6 +1450,15 @@ document.addEventListener('click', async (e) => {
     case 'close-sheet': return closeSheet();
     case 'month': ui.month = C.addMonths(ui.month, Number(d.delta)); return render();
     case 'copy-budget': return copyBudget();
+    // Análisis
+    case 'ana-period': ui.ana.period = d.v; ui.ana.month = null; return render();
+    case 'ana-range': return openRangeForm();
+    case 'ana-month': ui.ana.month = d.m; return render();
+    case 'ana-all': ui.ana.allCats = !ui.ana.allCats; return render();
+    case 'ana-cat': return openCategoryAnalysis(d.id);
+    case 'ana-go': return goToMovements(d);
+    case 'ana-budget': ui.month = C.todayISO().slice(0, 7); return openBudgetForm(d.id);
+    case 'ana-copy': ui.month = C.todayISO().slice(0, 7); return copyBudget();
     case 'new-account': return openAccountForm(null);
     case 'new-cat': return openCategoryForm(null, { kind: ui.catTab });
     case 'new-template': return openTemplateForm(null);
@@ -1199,8 +1476,15 @@ document.addEventListener('click', async (e) => {
 document.addEventListener('change', (e) => {
   if (e.target.matches('[data-action="toggle-archived"]')) { ui.showArchived = e.target.checked; render(); }
   if (e.target.id === 'f-account') { ui.filters.account = e.target.value; render(); }
+  if (e.target.id === 'f-ana-account') { ui.ana.account = e.target.value; render(); }
+  if (e.target.id === 'f-ana-extra') { ui.ana.withoutExtra = e.target.checked; render(); }
   if (e.target.id === 'f-category') { ui.filters.category = e.target.value; render(); }
 });
+// Los bloques plegables de Análisis conservan su estado al redibujar ("toggle" no burbujea).
+document.addEventListener('toggle', (e) => {
+  const k = e.target.dataset?.fold;
+  if (k) { if (e.target.open) ui.ana.open.add(k); else ui.ana.open.delete(k); }
+}, true);
 document.addEventListener('input', (e) => {
   if (e.target.id === 'q') { ui.filters.q = e.target.value; scheduleRender(); }
 });
